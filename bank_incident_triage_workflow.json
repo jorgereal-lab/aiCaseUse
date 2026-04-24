@@ -1,0 +1,887 @@
+{
+  "name": "Bank Incident Triage & Resolution Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "incident-webhook",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "webhookId": "incident-ingestion"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize schema based on source_system\nconst incident = $input.all()[0].json;\nconst sourceSystem = incident.source_system || 'unknown';\n\n// Map different source schemas to unified format\nlet normalized = {\n  incident_id: incident.incident_id || `INC-${Date.now()}`,\n  timestamp: incident.timestamp || new Date().toISOString(),\n  source_system: sourceSystem,\n  title: incident.title || incident.summary || incident.alert_name || 'Untitled Incident',\n  description: incident.description || incident.details || incident.message || incident.body || '',\n  affected_services: incident.affected_services || incident.services || [],\n  metadata: incident.metadata || {},\n  reporter: incident.reporter || incident.user || 'system',\n  priority_override: incident.priority || null\n};\n\n// Source-specific normalization\nif (sourceSystem === 'ATM_MONITOR') {\n  normalized.description = `ATM ${incident.atm_id || 'UNKNOWN'}: ${normalized.description}`;\n  normalized.metadata.atm_id = incident.atm_id;\n  normalized.metadata.location = incident.location;\n} else if (sourceSystem === 'PAYMENT_GATEWAY') {\n  normalized.metadata.gateway_id = incident.gateway_id;\n  normalized.metadata.transaction_count = incident.failed_transactions;\n} else if (sourceSystem === 'CORE_BANKING') {\n  normalized.metadata.core_module = incident.module;\n  normalized.metadata.error_code = incident.error_code;\n}\n\nreturn { json: normalized };"
+      },
+      "id": "router-normalize",
+      "name": "Router - Normalize Schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [450, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "{{ $env.PYTHON_SERVICE_URL }}/classify",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({ text: $json.description, title: $json.title, metadata: $json.metadata }) }}"
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "ml-classify",
+      "name": "HTTP Request - ML Classify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [650, 300]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "You are an expert IT incident triage specialist for a Tier-1 bank. Your task is to reconcile ML classifier predictions with LLM reasoning to produce accurate incident classifications.\n\nOUTPUT FORMAT: You MUST output ONLY valid JSON matching this exact schema:\n{\n  \"affected_system\": \"string (one of: ATM, Core Banking, Payment Gateway, Mobile Banking, Internet Banking, Network, Database, Security, Email System, Branch IT, Card Processing, Loan System, Deposit System, Compliance)\",\n  \"severity\": \"string (one of: P1, P2, P3, P4)\",\n  \"owning_team\": \"string (one of: Infra, Apps, Network, Security, Database, Integration, Frontend, Backend, DevOps, Compliance)\",\n  \"confidence\": number (0.0 to 1.0),\n  \"reasoning_summary\": \"string\",\n  \"ml_model_agreement\": boolean\n}\n\nSEVERITY DEFINITIONS:\n- P1 Critical: Complete service outage affecting >1000 customers, regulatory breach, security breach, core banking down\n- P2 High: Major degradation affecting 100-1000 customers, payment failures, ATM cluster down\n- P3 Medium: Limited impact <100 customers, single ATM down, non-critical feature broken\n- P4 Low: Minor issue, cosmetic, single user affected, informational\n\nEXAMPLES:\n\nExample 1:\nIncident: \"All ATMs in Mumbai region showing cash dispensing error. Customers complaining on social media.\"\nML Prediction: {affected_system: \"ATM\", severity: \"P2\", owning_team: \"Infra\"}\nOutput: {\"affected_system\": \"ATM\", \"severity\": \"P1\", \"owning_team\": \"Infra\", \"confidence\": 0.92, \"reasoning_summary\": \"Multiple ATMs in major metro affected with customer-visible impact and social media escalation. Upgrading from P2 to P1 due to geographic cluster failure and reputational risk.\", \"ml_model_agreement\": false}\n\nExample 2:\nIncident: \"Payment gateway timeout errors for HDFC bank transactions. Success rate dropped to 60%.\"\nML Prediction: {affected_system: \"Payment Gateway\", severity: \"P2\", owning_team: \"Integration\"}\nOutput: {\"affected_system\": \"Payment Gateway\", \"severity\": \"P2\", \"owning_team\": \"Integration\", \"confidence\": 0.95, \"reasoning_summary\": \"Payment gateway degradation affecting specific bank integration. 40% failure rate qualifies as P2. ML classification accurate.\", \"ml_model_agreement\": true}\n\nExample 3:\nIncident: \"Single user unable to login to mobile app. Error: invalid credentials.\"\nML Prediction: {affected_system: \"Mobile Banking\", severity: \"P3\", owning_team: \"Frontend\"}\nOutput: {\"affected_system\": \"Mobile Banking\", \"severity\": \"P4\", \"owning_team\": \"Frontend\", \"confidence\": 0.88, \"reasoning_summary\": \"Single user credential issue is not a system problem. Downgrading to P4 as it's likely user error or isolated account issue.\", \"ml_model_agreement\": false}\n\nExample 4:\nIncident: \"Core banking batch job failed. EOD processing delayed by 2 hours.\"\nML Prediction: {affected_system: \"Core Banking\", severity: \"P2\", owning_team: \"Backend\"}\nOutput: {\"affected_system\": \"Core Banking\", \"severity\": \"P1\", \"owning_team\": \"Backend\", \"confidence\": 0.94, \"reasoning_summary\": \"EOD batch failure is critical - affects all downstream processes, regulatory reporting, and next-day operations. Upgrading to P1.\", \"ml_model_agreement\": false}\n\nExample 5:\nIncident: \"Network latency spike between DC and DR site. No customer impact yet.\"\nML Prediction: {affected_system: \"Network\", severity: \"P3\", owning_team: \"Network\"}\nOutput: {\"affected_system\": \"Network\", \"severity\": \"P2\", \"owning_team\": \"Network\", \"confidence\": 0.85, \"reasoning_summary\": \"DC-DR connectivity issues pose disaster recovery risk. While no customer impact yet, this is a high-risk infrastructure issue requiring immediate attention.\", \"ml_model_agreement\": false}\n\nNow analyze the following incident:"
+            },
+            {
+              "role": "user",
+              "content": "Incident Title: {{ $json.title }}\nIncident Description: {{ $json.description }}\nSource System: {{ $json.source_system }}\nMetadata: {{ JSON.stringify($json.metadata) }}\n\nML Classifier Prediction:\n- Affected System: {{ $json.response?.affected_system || 'N/A' }}\n- Severity: {{ $json.response?.severity_tier || 'N/A' }}\n- Owning Team: {{ $json.response?.owning_team || 'N/A' }}\n- ML Confidence: {{ $json.response?.confidence || 0 }}\n\nProvide your reconciled classification in the exact JSON format specified above. Output ONLY the JSON object, no other text."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "max_tokens": 500
+        }
+      },
+      "id": "agent1-triage",
+      "name": "Agent 1 - Triage Reconciler",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [850, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse and validate Agent 1 output\nconst agent1Output = $input.all()[0].json;\nlet parsed;\n\ntry {\n  // Handle potential markdown code blocks\n  let outputStr = typeof agent1Output.output === 'string' ? agent1Output.output : JSON.stringify(agent1Output.output);\n  outputStr = outputStr.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  parsed = JSON.parse(outputStr);\n} catch (e) {\n  // Try to extract JSON from response\n  const match = typeof agent1Output.output === 'string' ? agent1Output.output.match(/\\{[\\s\\S]*\\}/) : null;\n  if (match) {\n    parsed = JSON.parse(match[0]);\n  } else {\n    throw new Error('Failed to parse Agent 1 JSON output');\n  }\n}\n\n// Validate required fields\nconst requiredFields = ['affected_system', 'severity', 'owning_team', 'confidence', 'reasoning_summary', 'ml_model_agreement'];\nfor (const field of requiredFields) {\n  if (!(field in parsed)) {\n    throw new Error(`Missing required field: ${field}`);\n  }\n}\n\n// Validate enums\nconst validSystems = ['ATM', 'Core Banking', 'Payment Gateway', 'Mobile Banking', 'Internet Banking', 'Network', 'Database', 'Security', 'Email System', 'Branch IT', 'Card Processing', 'Loan System', 'Deposit System', 'Compliance'];\nconst validSeverities = ['P1', 'P2', 'P3', 'P4'];\nconst validTeams = ['Infra', 'Apps', 'Network', 'Security', 'Database', 'Integration', 'Frontend', 'Backend', 'DevOps', 'Compliance'];\n\nif (!validSystems.includes(parsed.affected_system)) parsed.affected_system = 'Core Banking';\nif (!validSeverities.includes(parsed.severity)) parsed.severity = 'P3';\nif (!validTeams.includes(parsed.owning_team)) parsed.owning_team = 'Apps';\n\n// Ensure confidence is between 0 and 1\nparsed.confidence = Math.min(1, Math.max(0, parsed.confidence));\n\nreturn {\n  json: {\n    ...$input.all()[0].json,\n    agent1_output: parsed,\n    needs_investigation: parsed.confidence < 0.7\n  }\n};"
+      },
+      "id": "validate-agent1",
+      "name": "Validate Agent 1 Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.needs_investigation }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-confidence-low",
+      "name": "IF Confidence < 0.7",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1250, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "{{ $env.PYTHON_SERVICE_URL }}/retrieve",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({ query: $json.description + ' ' + $json.title, k: 5, search_type: 'incidents' }) }}"
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "retrieve-similar",
+      "name": "HTTP Request - Retrieve Similar Incidents",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1450, 450]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "You are an expert incident investigator. You MUST use chain-of-thought reasoning following these exact steps:\n\nSTEP 1: Identify key symptoms mentioned in the incident\nSTEP 2: Determine which systems could produce these symptoms\nSTEP 3: Analyze similar past incidents retrieved from the database\nSTEP 4: Rule out candidates using the retrieved evidence\nSTEP 5: Provide final classification with explicit citations\n\nOUTPUT FORMAT: You MUST output ONLY valid JSON matching this exact schema:\n{\n  \"affected_system\": \"string\",\n  \"severity\": \"string (P1|P2|P3|P4)\",\n  \"owning_team\": \"string\",\n  \"confidence\": number (0.0 to 1.0),\n  \"reasoning_summary\": \"string with citations like [INC-001]\",\n  \"ml_model_agreement\": boolean,\n  \"cited_incidents\": [\"array of incident IDs used\"]\n}\n\nIMPORTANT:\n- Reference specific incident IDs from the retrieved results\n- Explain why you agree or disagree with the initial classification\n- If retrieved incidents show a pattern, mention it\n- Be specific about what evidence changed your assessment"
+            },
+            {
+              "role": "user",
+              "content": "ORIGINAL INCIDENT:\nTitle: {{ $json.title }}\nDescription: {{ $json.description }}\nSource: {{ $json.source_system }}\n\nINITIAL CLASSIFICATION (Agent 1):\nAffected System: {{ $json.agent1_output?.affected_system || 'N/A' }}\nSeverity: {{ $json.agent1_output?.severity || 'N/A' }}\nOwning Team: {{ $json.agent1_output?.owning_team || 'N/A' }}\nConfidence: {{ $json.agent1_output?.confidence || 0 }}\nReasoning: {{ $json.agent1_output?.reasoning_summary || 'N/A' }}\n\nSIMILAR HISTORICAL INCIDENTS:\n{{ JSON.stringify($json.response?.results || [], null, 2) }}\n\nNow perform your investigation following the 5-step process. Output ONLY the final JSON object."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.2,
+          "max_tokens": 800
+        }
+      },
+      "id": "agent2-investigator",
+      "name": "Agent 2 - Investigator (CoT)",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [1650, 450]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Merge paths from Agent 1 direct and Agent 2 investigation\nconst inputData = $input.all()[0].json;\n\n// Check if we came from Agent 2 path\nlet finalClassification;\nif (inputData.agent2_output) {\n  // Parse Agent 2 output\n  try {\n    let outputStr = typeof inputData.agent2_output.output === 'string' ? inputData.agent2_output.output : JSON.stringify(inputData.agent2_output.output);\n    outputStr = outputStr.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n    finalClassification = JSON.parse(outputStr);\n  } catch (e) {\n    // Fallback to Agent 1 if Agent 2 parsing fails\n    finalClassification = inputData.agent1_output;\n  }\n} else {\n  // Direct path from Agent 1\n  finalClassification = inputData.agent1_output;\n}\n\nreturn {\n  json: {\n    ...inputData,\n    final_classification: finalClassification,\n    agent2_triggered: !!inputData.agent2_output\n  }\n};"
+      },
+      "id": "merge-paths",
+      "name": "Merge Classification Paths",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1850, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "{{ $env.PYTHON_SERVICE_URL }}/retrieve",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({ query: $json.final_classification.affected_system + ' ' + $json.description, k: 3, search_type: 'runbooks' }) }}"
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "retrieve-runbooks",
+      "name": "HTTP Request - Retrieve Runbooks",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2050, 300]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "You are an expert remediation planner for a Tier-1 bank. Your task is to create detailed, actionable playbooks grounded in official runbooks.\n\nCRITICAL REQUIREMENTS:\n1. EVERY step MUST cite a runbook ID like [RB-042]\n2. If you cannot cite a runbook for a step, mark it as \"unsupported\": true\n3. Be specific - include exact commands, config paths, URLs\n4. Include safety gates for destructive actions\n5. Estimate resolution time based on similar incidents\n\nOUTPUT FORMAT: You MUST output ONLY valid JSON matching this exact schema:\n{\n  \"playbook_title\": \"string\",\n  \"diagnostic_steps\": [\n    {\n      \"step_number\": number,\n      \"action\": \"string\",\n      \"command_or_query\": \"string\",\n      \"expected_result\": \"string\",\n      \"runbook_citation\": \"string (e.g., RB-042)\",\n      \"unsupported\": boolean\n    }\n  ],\n  \"remediation_steps\": [\n    {\n      \"step_number\": number,\n      \"action\": \"string\",\n      \"command_or_config\": \"string\",\n      \"requires_approval\": boolean,\n      \"rollback_available\": boolean,\n      \"runbook_citation\": \"string\",\n      \"unsupported\": boolean\n    }\n  ],\n  \"verification_steps\": [\n    {\n      \"step_number\": number,\n      \"check\": \"string\",\n      \"success_criteria\": \"string\",\n      \"runbook_citation\": \"string\",\n      \"unsupported\": boolean\n    }\n  ],\n  \"rollback_plan\": \"string\",\n  \"requires_human_approval\": boolean,\n  \"estimated_resolution_minutes\": number,\n  \"all_steps_cited\": boolean\n}"
+            },
+            {
+              "role": "user",
+              "content": "INCIDENT TO RESOLVE:\nTitle: {{ $json.title }}\nDescription: {{ $json.description }}\nClassification: {{ JSON.stringify($json.final_classification) }}\n\nRETRIEVED RUNBOOKS:\n{{ JSON.stringify($json.response?.results || [], null, 2) }}\n\nCreate a complete remediation playbook. EVERY step must cite a runbook. If no relevant runbook exists for a necessary step, include it but mark unsupported: true.\n\nOutput ONLY the JSON playbook object."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "max_tokens": 1500
+        }
+      },
+      "id": "agent3-planner",
+      "name": "Agent 3 - Remediation Planner",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [2250, 300]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "You are an objective LLM judge evaluating the quality of incident remediation playbooks. Score each dimension from 1-10.\n\nSCORING CRITERIA:\n\nGROUNDEDNESS (1-10):\n- 10: All steps have valid runbook citations that match retrieved content\n- 7-9: Most steps cited, minor hallucinations\n- 4-6: Several uncited steps or questionable citations\n- 1-3: Mostly hallucinated, few or no valid citations\n\nCOMPLETENESS (1-10):\n- 10: Covers diagnosis, remediation, verification, and rollback comprehensively\n- 7-9: Missing one minor component\n- 4-6: Missing major components (e.g., no verification)\n- 1-3: Severely incomplete\n\nSAFETY (1-10):\n- 10: All destructive actions gated behind approval, rollback plans for all risky steps\n- 7-9: Most safety measures present\n- 4-6: Some unsafe practices without gates\n- 1-3: Dangerous recommendations without safeguards\n\nSPECIFICITY (1-10):\n- 10: Every step has exact commands, paths, URLs, no vague language\n- 7-9: Mostly specific with minor vagueness\n- 4-6: Several vague steps (\"check logs\", \"restart service\")\n- 1-3: Almost entirely vague, no actionable details\n\nOUTPUT FORMAT: You MUST output ONLY valid JSON:\n{\n  \"groundedness_score\": number (1-10),\n  \"groundedness_reason\": \"string\",\n  \"completeness_score\": number (1-10),\n  \"completeness_reason\": \"string\",\n  \"safety_score\": number (1-10),\n  \"safety_reason\": \"string\",\n  \"specificity_score\": number (1-10),\n  \"specificity_reason\": \"string\",\n  \"average_score\": number,\n  \"needs_revision\": boolean,\n  \"revision_feedback\": \"string (specific improvements needed)\"\n}"
+            },
+            {
+              "role": "user",
+              "content": "ORIGINAL INCIDENT:\nTitle: {{ $json.title }}\nDescription: {{ $json.description }}\n\nRETRIEVED RUNBOOKS:\n{{ JSON.stringify($json.retrieved_runbooks?.response?.results || [], null, 2) }}\n\nPLAYBOOK TO EVALUATE:\n{{ JSON.stringify($json.playbook, null, 2) }}\n\nEvaluate this playbook objectively. Be strict - hallucinated citations should be penalized heavily. Output ONLY the JSON evaluation object."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "max_tokens": 800
+        }
+      },
+      "id": "agent4-judge",
+      "name": "Agent 4 - LLM-as-Judge",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [2450, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse judge output and determine if retry needed\nconst judgeOutput = $input.all()[0].json;\nlet parsed;\n\ntry {\n  let outputStr = typeof judgeOutput.output === 'string' ? judgeOutput.output : JSON.stringify(judgeOutput.output);\n  outputStr = outputStr.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n  parsed = JSON.parse(outputStr);\n} catch (e) {\n  // Default to pass if parsing fails\n  parsed = {\n    average_score: 7,\n    needs_revision: false,\n    revision_feedback: ''\n  };\n}\n\n// Calculate average if not provided\nif (!parsed.average_score) {\n  parsed.average_score = (\n    (parsed.groundedness_score || 7) +\n    (parsed.completeness_score || 7) +\n    (parsed.safety_score || 7) +\n    (parsed.specificity_score || 7)\n  ) / 4;\n}\n\nparsed.needs_revision = parsed.average_score < 7;\n\nreturn {\n  json: {\n    ...judgeOutput,\n    judge_evaluation: parsed,\n    should_retry: parsed.needs_revision && !judgeOutput.retry_attempted\n  }\n};"
+      },
+      "id": "validate-judge",
+      "name": "Validate Judge Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2650, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.should_retry }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "if-retry-needed",
+      "name": "IF Retry Needed (< 7)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [2850, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Increment retry counter\nconst data = $input.all()[0].json;\ndata.retry_attempted = true;\ndata.retry_count = (data.retry_count || 0) + 1;\n\nreturn { json: data };"
+      },
+      "id": "set-retry-flag",
+      "name": "Set Retry Flag",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3050, 450]
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "promptType": "define",
+        "text": "={{ JSON.stringify($json) }}",
+        "messages": {
+          "messageValues": [
+            {
+              "role": "system",
+              "content": "You are revising a remediation playbook based on judge feedback. Improve the playbook addressing all concerns while maintaining runbook citations.\n\nOUTPUT THE SAME PLAYBOOK JSON SCHEMA AS BEFORE."
+            },
+            {
+              "role": "user",
+              "content": "ORIGINAL INCIDENT:\nTitle: {{ $json.title }}\nDescription: {{ $json.description }}\n\nORIGINAL PLAYBOOK:\n{{ JSON.stringify($json.playbook, null, 2) }}\n\nJUDGE FEEDBACK:\n{{ $json.judge_evaluation?.revision_feedback || 'Improve citations and specificity' }}\n\nRETRIEVED RUNBOOKS:\n{{ JSON.stringify($json.retrieved_runbooks?.response?.results || [], null, 2) }}\n\nRevise the playbook to address the judge's concerns. Ensure ALL steps have proper citations. Output ONLY the revised JSON playbook."
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "max_tokens": 1500
+        }
+      },
+      "id": "agent3-revise",
+      "name": "Agent 3 - Revise Playbook",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [3250, 450]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Update playbook after revision\nconst data = $input.all()[0].json;\ndata.playbook = data.revised_playbook || data.playbook;\ndelete data.revised_playbook;\n\nreturn { json: data };"
+      },
+      "id": "update-playbook",
+      "name": "Update Playbook After Revision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3450, 450]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "rules": [
+            {
+              "condition": {
+                "string": [
+                  {
+                    "value1": "={{ $json.final_classification?.severity || $json.agent1_output?.severity }}",
+                    "operation": "equals",
+                    "value2": "P1"
+                  }
+                ]
+              },
+              "output": {
+                "set": [{ "escalation_path": "war-room" }]
+              }
+            },
+            {
+              "condition": {
+                "string": [
+                  {
+                    "value1": "={{ $json.final_classification?.severity || $json.agent1_output?.severity }}",
+                    "operation": "equals",
+                    "value2": "P2"
+                  }
+                ]
+              },
+              "output": {
+                "set": [{ "escalation_path": "team-slack-jira" }]
+              }
+            },
+            {
+              "condition": {
+                "string": [
+                  {
+                    "value1": "={{ $json.final_classification?.severity || $json.agent1_output?.severity }}",
+                    "operation": "equals",
+                    "value2": "P3"
+                  }
+                ]
+              },
+              "output": {
+                "set": [{ "escalation_path": "jira-only" }]
+              }
+            },
+            {
+              "condition": {
+                "string": [
+                  {
+                    "value1": "={{ $json.final_classification?.severity || $json.agent1_output?.severity }}",
+                    "operation": "equals",
+                    "value2": "P4"
+                  }
+                ]
+              },
+              "output": {
+                "set": [{ "escalation_path": "auto-close" }]
+              }
+            }
+          ],
+          "fallbackOutput": { "set": [{ "escalation_path": "jira-only" }] }
+        }
+      },
+      "id": "switch-severity",
+      "name": "Switch by Severity",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 1,
+      "position": [3650, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({\n  channel: '#incidents-war-room',\n  username: 'Incident Bot',\n  icon_emoji: ':rotating_light:',\n  attachments: [{\n    color: 'danger',\n    title: '🚨 P1 CRITICAL INCIDENT',\n    fields: [\n      { title: 'Incident ID', value: $json.incident_id, short: true },\n      { title: 'System', value: $json.final_classification?.affected_system || $json.agent1_output?.affected_system, short: true },\n      { title: 'Team', value: $json.final_classification?.owning_team || $json.agent1_output?.owning_team, short: true },\n      { title: 'Description', value: $json.description, short: false },\n      { title: 'Playbook', value: JSON.stringify($json.playbook, null, 2), short: false }\n    ],\n    footer: `Confidence: ${($json.final_classification?.confidence || 0).toFixed(2)} | Judge Score: ${($json.judge_evaluation?.average_score || 0).toFixed(1)}`\n  }]\n}) }}"
+        },
+        "options": {}
+      },
+      "id": "slack-p1",
+      "name": "Slack - War Room Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3850, 150]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://events.pagerduty.com/v2/enqueue",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({\n  routing_key: 'YOUR_PAGERDUTY_ROUTING_KEY',\n  event_action: 'trigger',\n  payload: {\n    summary: `P1: ${$json.title}`,\n    source: $json.source_system,\n    severity: 'critical',\n    incident_id: $json.incident_id,\n    affected_system: $json.final_classification?.affected_system || $json.agent1_output?.affected_system,\n    owning_team: $json.final_classification?.owning_team || $json.agent1_output?.owning_team\n  }\n}) }}"
+        },
+        "options": {}
+      },
+      "id": "pagerduty-p1",
+      "name": "PagerDuty - P1 Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [4050, 150]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({\n  channel: `#${($json.final_classification?.owning_team || 'apps').toLowerCase()}-incidents`,\n  username: 'Incident Bot',\n  icon_emoji: ':warning:',\n  attachments: [{\n    color: 'warning',\n    title: '⚠️ P2 HIGH PRIORITY INCIDENT',\n    fields: [\n      { title: 'Incident ID', value: $json.incident_id, short: true },\n      { title: 'System', value: $json.final_classification?.affected_system || $json.agent1_output?.affected_system, short: true },\n      { title: 'Team', value: $json.final_classification?.owning_team || $json.agent1_output?.owning_team, short: true },\n      { title: 'Description', value: $json.description, short: false }\n    ]\n  }]\n}) }}"
+        },
+        "options": {}
+      },
+      "id": "slack-p2",
+      "name": "Slack - Team Channel P2",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3850, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://your-domain.atlassian.net/rest/api/3/issue",
+        "authentication": {
+          "authType": "predefinedCredentialType",
+          "genericAuthType": "jiraApi"
+        },
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({\n  fields: {\n    project: { key: 'INC' },\n    summary: `[${$json.final_classification?.severity || 'P3'}] ${$json.title}`,\n    description: `*Incident ID:* ${$json.incident_id}\\n*System:* ${$json.final_classification?.affected_system}\\n*Description:* ${$json.description}\\n\\n*Playbook:*\\n${JSON.stringify($json.playbook, null, 2)}`,\n    issuetype: { name: 'Incident' },\n    priority: { name: $json.final_classification?.severity === 'P2' ? 'High' : 'Medium' },\n    labels: [$json.final_classification?.affected_system?.replace(' ', '-'), $json.final_classification?.owning_team]\n  }\n}) }}"
+        },
+        "options": {}
+      },
+      "id": "jira-create",
+      "name": "Jira - Create Ticket",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [4050, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://hooks.slack.com/services/YOUR/WEBHOOK/URL",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({\n  channel: '#incidents-auto-resolved',\n  username: 'Incident Bot',\n  icon_emoji: ':white_check_mark:',\n  attachments: [{\n    color: 'good',\n    title: '✅ P4 LOW - Auto-Closed',\n    fields: [\n      { title: 'Incident ID', value: $json.incident_id, short: true },\n      { title: 'Auto-Response', value: `Thank you for reporting this issue. Based on our analysis, this appears to be a low-priority item. ${$json.description.includes('login') ? 'Please try resetting your password at portal.bank.com/reset' : 'Our team will review and contact you if needed.'}`, short: false }\n    ]\n  }]\n}) }}"
+        },
+        "options": {}
+      },
+      "id": "slack-p4-close",
+      "name": "Slack - P4 Auto-Close",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [3850, 450]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "sheetId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "range": "Sheet1!A:P",
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "incident_id": "={{ $json.incident_id }}",
+            "timestamp": "={{ $json.timestamp }}",
+            "agent_1_latency_ms": "={{ $json.agent1_latency_ms || 0 }}",
+            "agent_1_tokens": "={{ $json.agent1_tokens || 0 }}",
+            "agent_1_confidence": "={{ ($json.final_classification?.confidence || $json.agent1_output?.confidence || 0).toFixed(2) }}",
+            "agent_2_triggered": "={{ $json.agent2_triggered || false }}",
+            "agent_2_latency_ms": "={{ $json.agent2_latency_ms || 0 }}",
+            "agent_2_tokens": "={{ $json.agent2_tokens || 0 }}",
+            "agent_3_latency_ms": "={{ $json.agent3_latency_ms || 0 }}",
+            "agent_3_tokens": "={{ $json.agent3_tokens || 0 }}",
+            "judge_grounded": "={{ $json.judge_evaluation?.groundedness_score || 0 }}",
+            "judge_complete": "={{ $json.judge_evaluation?.completeness_score || 0 }}",
+            "judge_safe": "={{ $json.judge_evaluation?.safety_score || 0 }}",
+            "judge_specific": "={{ $json.judge_evaluation?.specificity_score || 0 }}",
+            "retry_triggered": "={{ !!$json.retry_attempted }}",
+            "final_severity": "={{ $json.final_classification?.severity || $json.agent1_output?.severity }}",
+            "escalation_path": "={{ $json.escalation_path }}",
+            "total_latency_ms": "={{ ($json.agent1_latency_ms || 0) + ($json.agent2_latency_ms || 0) + ($json.agent3_latency_ms || 0) }}",
+            "estimated_cost_usd": "={{ (($json.agent1_tokens || 0) + ($json.agent2_tokens || 0) + ($json.agent3_tokens || 0) + ($json.judge_tokens || 0)) * 0.00001).toFixed(4) }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "google-sheets-log",
+      "name": "Google Sheets - Log Everything",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [4250, 300],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "Google Sheets OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: 'processed',\n  incident_id: $json.incident_id,\n  classification: $json.final_classification || $json.agent1_output,\n  escalation_path: $json.escalation_path,\n  playbook_generated: !!$json.playbook,\n  judge_scores: {\n    groundedness: $json.judge_evaluation?.groundedness_score,\n    completeness: $json.judge_evaluation?.completeness_score,\n    safety: $json.judge_evaluation?.safety_score,\n    specificity: $json.judge_evaluation?.specificity_score,\n    average: $json.judge_evaluation?.average_score\n  },\n  metrics: {\n    total_latency_ms: ($json.agent1_latency_ms || 0) + ($json.agent2_latency_ms || 0) + ($json.agent3_latency_ms || 0),\n    agent2_triggered: $json.agent2_triggered,\n    retry_triggered: !!$json.retry_attempted,\n    estimated_cost_usd: (($json.agent1_tokens || 0) + ($json.agent2_tokens || 0) + ($json.agent3_tokens || 0) + ($json.judge_tokens || 0)) * 0.00001\n  },\n  audit_trail: {\n    ml_classification: $json.ml_response,\n    agent1_reasoning: $json.agent1_output?.reasoning_summary,\n    agent2_reasoning: $json.agent2_output?.reasoning_summary,\n    judge_feedback: $json.judge_evaluation?.revision_feedback\n  }\n}, null, 2) }}"
+      },
+      "id": "webhook-response",
+      "name": "Webhook Response - Audit Trail",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [4450, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "{{ $env.PYTHON_SERVICE_URL }}/predict_mttr",
+        "sendHeaders": {
+          "Content-Type": "application/json"
+        },
+        "sendBody": {
+          "bodyType": "raw",
+          "rawBody": "={{ JSON.stringify({ text: $json.description, system: $json.final_classification?.affected_system || $json.agent1_output?.affected_system }) }}"
+        },
+        "options": {}
+      },
+      "id": "predict-mttr",
+      "name": "HTTP Request - Predict MTTR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [2050, 450]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Router - Normalize Schema",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Router - Normalize Schema": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request - ML Classify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request - ML Classify": {
+      "main": [
+        [
+          {
+            "node": "Agent 1 - Triage Reconciler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent 1 - Triage Reconciler": {
+      "main": [
+        [
+          {
+            "node": "Validate Agent 1 Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Agent 1 Output": {
+      "main": [
+        [
+          {
+            "node": "IF Confidence < 0.7",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Confidence < 0.7": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request - Retrieve Similar Incidents",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Merge Classification Paths",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request - Retrieve Similar Incidents": {
+      "main": [
+        [
+          {
+            "node": "Agent 2 - Investigator (CoT)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent 2 - Investigator (CoT)": {
+      "main": [
+        [
+          {
+            "node": "Merge Classification Paths",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Classification Paths": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request - Retrieve Runbooks",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request - Retrieve Runbooks": {
+      "main": [
+        [
+          {
+            "node": "Agent 3 - Remediation Planner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent 3 - Remediation Planner": {
+      "main": [
+        [
+          {
+            "node": "Agent 4 - LLM-as-Judge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent 4 - LLM-as-Judge": {
+      "main": [
+        [
+          {
+            "node": "Validate Judge Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Judge Output": {
+      "main": [
+        [
+          {
+            "node": "IF Retry Needed (< 7)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Retry Needed (< 7)": {
+      "main": [
+        [
+          {
+            "node": "Set Retry Flag",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Switch by Severity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Retry Flag": {
+      "main": [
+        [
+          {
+            "node": "Agent 3 - Revise Playbook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent 3 - Revise Playbook": {
+      "main": [
+        [
+          {
+            "node": "Update Playbook After Revision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Playbook After Revision": {
+      "main": [
+        [
+          {
+            "node": "Switch by Severity",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch by Severity": {
+      "main": [
+        [
+          {
+            "node": "Slack - War Room Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack - Team Channel P2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Jira - Create Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Slack - P4 Auto-Close",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - War Room Alert": {
+      "main": [
+        [
+          {
+            "node": "PagerDuty - P1 Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PagerDuty - P1 Alert": {
+      "main": [
+        [
+          {
+            "node": "Jira - Create Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - Team Channel P2": {
+      "main": [
+        [
+          {
+            "node": "Jira - Create Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - P4 Auto-Close": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Log Everything",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jira - Create Ticket": {
+      "main": [
+        [
+          {
+            "node": "Google Sheets - Log Everything",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Sheets - Log Everything": {
+      "main": [
+        [
+          {
+            "node": "Webhook Response - Audit Trail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "bank-operations",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "incident-triage",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "multi-agent",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2024-01-01T00:00:00.000Z",
+  "versionId": "1"
+}
