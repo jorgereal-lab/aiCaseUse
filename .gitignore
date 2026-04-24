@@ -1,60 +1,66 @@
-```json
-{
-  "workflow": {
-    "name": "Bank Incident Triage",
-    "description": "Workflow for triaging bank incidents based on severity and type",
-    "steps": [
-      {
-        "name": "Identify Incident Type",
-        "description": "Classify the incident into categories like fraud, system failure, compliance breach",
-        "input": ["incident_details"],
-        "output": ["incident_type", "severity_level"]
-      },
-      {
-        "name": "Assign Priority",
-        "description": "Determine the priority level based on impact and urgency",
-        "input": ["incident_type", "severity_level", "affected_customers", "financial_impact"],
-        "output": ["priority_level", "response_team"]
-      },
-      {
-        "name": "Notify Stakeholders",
-        "description": "Send notifications to relevant teams and management",
-        "input": ["priority_level", "response_team", "contact_list"],
-        "output": ["notification_status"]
-      },
-      {
-        "name": "Escalate if Needed",
-        "description": "Escalate to higher authorities based on severity thresholds",
-        "input": ["priority_level", "escalation_criteria"],
-        "output": ["escalation_status", "escalated_to"]
-      },
-      {
-        "name": "Document and Log",
-        "description": "Log the incident details and actions taken for audit purposes",
-        "input": ["incident_details", "actions_taken", "resolution_status"],
-        "output": ["log_entry", "audit_trail"]
-      }
-    ],
-    "triggers": [
-      {
-        "type": "manual",
-        "description": "Triggered by security team or automated monitoring tools"
-      }
-    ],
-    "conditions": [
-      {
-        "field": "severity_level",
-        "operator": ">=",
-        "value": 3,
-        "action": "notify_management"
-      },
-      {
-        "field": "incident_type",
-        "operator": "==",
-        "value": "fraud",
-        "action": "block_accounts"
-      }
-    ]
-  }
-}
-```
+# Configuration and data files
+*.json
+*.env
+*.env.local
+*.env.*
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+
+# Editors and IDEs
+.vscode/
+.idea/
+
+# Dependencies and build artifacts
+node_modules/
+venv/
+.venv/
+__pycache__/
+dist/
+build/
+target/
+.gradle/
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Coverage reports
+coverage/
+htmlcov/
+.coverage
+
+# Python specific
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg-info/
+.eggs/
+
+# Compressed files
+*.zip
+*.gz
+*.tar
+*.tgz
+*.bz2
+*.xz
+*.7z
+*.rar
+*.zst
+*.lz4
+*.lzh
+*.cab
+*.arj
+*.rpm
+*.deb
+*.Z
+*.lz
+*.lzo
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tar.zst
